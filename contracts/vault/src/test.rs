@@ -22,7 +22,7 @@ use crate::sweep::{MIN_SWEEP_TIMELOCK_SECS, SWEEP_TIMELOCK_SECS};
 use crate::types::{
     DEFAULT_CHALLENGE_WINDOW_SECS as CHALLENGE_WINDOW_SECS, EVENT_DEPOSIT,
     EVENT_DEPOSITS_PAUSED_CHANGED, EVENT_FIXED_DISTRIBUTED, EVENT_FIXED_SHARES_CONFIGURED,
-    EVENT_VESTING_CREATED,
+    EVENT_FIXED_SPLIT_DUST, EVENT_VESTING_CREATED,
 };
 use crate::{ClaimStatus, SplitStreamVault, SplitStreamVaultClient, SweepRequestData};
 
@@ -784,14 +784,14 @@ mod challenge_window {
         let t = setup();
         let (root1, _) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
         let (root2, claims2) = build_manifest(&t.env, &[(t.admin.clone(), 200)]);
-        
+
         // Post root at t=1_000_000
         t.env.ledger().set_timestamp(1_000_000);
         t.client().post_cycle_root(&1, &root1, &100);
 
         // Timestamp jumps backwards before the window would have opened
         t.env.ledger().set_timestamp(900_000);
-        
+
         // Replace works even with backwards timestamp
         t.client().challenge_and_replace_root(&1, &root2, &200);
         let info = t.client().get_cycle_info(&1).unwrap();
@@ -811,7 +811,7 @@ mod challenge_window {
     fn sweep_timelock_unaffected_by_backwards_timestamp_jump() {
         let t = setup();
         fund_vault(&t, 10_000);
-        
+
         // Request sweep at t=1_000_000
         t.env.ledger().set_timestamp(1_000_000);
         t.client().request_sweep(&t.oracle, &2_500);
@@ -1444,10 +1444,14 @@ mod fixed_vesting_sweep {
         let mainnet_mem_budget: u64 = 40_000_000;
 
         std::println!("Mainnet budget check for 100 recipients:");
-        std::println!("  CPU: {cpu_100} / {mainnet_cpu_budget} ({:.1}%)", 
-                      (cpu_100 as f64 / mainnet_cpu_budget as f64) * 100.0);
-        std::println!("  Memory: {mem_100} / {mainnet_mem_budget} ({:.1}%)",
-                      (mem_100 as f64 / mainnet_mem_budget as f64) * 100.0);
+        std::println!(
+            "  CPU: {cpu_100} / {mainnet_cpu_budget} ({:.1}%)",
+            (cpu_100 as f64 / mainnet_cpu_budget as f64) * 100.0
+        );
+        std::println!(
+            "  Memory: {mem_100} / {mainnet_mem_budget} ({:.1}%)",
+            (mem_100 as f64 / mainnet_mem_budget as f64) * 100.0
+        );
 
         // Assert that 100 recipients fit comfortably within budget with margin
         // Allow up to 10% of the budget (should be much less in practice)
@@ -1508,9 +1512,7 @@ mod fixed_vesting_sweep {
         // Jump the ledger timestamp far into the future (well beyond any
         // per-request expiry timeout, simulating a long-dormant request).
         // The timelock has long elapsed, but the balance constraint remains.
-        t.env
-            .ledger()
-            .set_timestamp(1_000_000 + 365 * 24 * 60 * 60); // ~1 year later
+        t.env.ledger().set_timestamp(1_000_000 + 365 * 24 * 60 * 60); // ~1 year later
 
         // The sweep still cannot execute because it would take reserved funds.
         assert_eq!(
@@ -1537,9 +1539,7 @@ mod fixed_vesting_sweep {
         t.client().request_sweep(&t.oracle, &5_000);
 
         // Jump far into the future.
-        t.env
-            .ledger()
-            .set_timestamp(1_000_000 + 180 * 24 * 60 * 60); // ~180 days later
+        t.env.ledger().set_timestamp(1_000_000 + 180 * 24 * 60 * 60); // ~180 days later
 
         // Cancel should still work and clear the old request.
         t.client().cancel_sweep();
@@ -2182,8 +2182,10 @@ mod cycle_independence {
         // Set up three distinct cycles with different amounts and manifests.
         let (root1, claims1) = build_manifest(&t.env, &[(t.admin.clone(), 1_000)]);
         let (root2, claims2) = build_manifest(&t.env, &[(t.oracle.clone(), 2_000)]);
-        let (root3, claims3) =
-            build_manifest(&t.env, &[(t.admin.clone(), 3_000), (t.oracle.clone(), 1_500)]);
+        let (root3, claims3) = build_manifest(
+            &t.env,
+            &[(t.admin.clone(), 3_000), (t.oracle.clone(), 1_500)],
+        );
 
         // Post all three cycles.
         t.client().post_cycle_root(&1, &root1, &1_000);
@@ -2346,13 +2348,8 @@ mod cycle_independence {
         fund_vault(&t, 10_000);
 
         // Mixed manifest: some contributors with points, one with zero.
-        let (root, claims) = build_manifest(
-            &t.env,
-            &[
-                (t.admin.clone(), 0),
-                (t.oracle.clone(), 500),
-            ],
-        );
+        let (root, claims) =
+            build_manifest(&t.env, &[(t.admin.clone(), 0), (t.oracle.clone(), 500)]);
         t.client().post_cycle_root(&1, &root, &500);
         t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
 
@@ -2728,11 +2725,73 @@ mod auth {
             };
             assert_eq!(
                 env.events().all().filter_by_contract(&client.address),
-                vec![&env, event(&r1, 700), event(&r2, 300)],
+                vec![
+                    &env,
+                    event(&r1, 700),
+                    event(&r2, 300),
+                    (
+                        client.address.clone(),
+                        (
+                            Symbol::new(&env, EVENT_FIXED_SPLIT_DUST),
+                            1_i128,
+                            1_001_i128,
+                        )
+                            .into_val(&env),
+                        ().into_val(&env),
+                    ),
+                ],
                 "as_admin = {as_admin}"
             );
             assert_eq!(client.get_balance(&r1), 700);
             assert_eq!(client.get_balance(&r2), 300);
+        }
+    }
+
+    #[test]
+    fn fixed_split_dust_event_is_exact_and_only_emitted_for_truncation() {
+        for as_admin in [true, false] {
+            for (amount, dust) in [(1_001_i128, Some(1_i128)), (1_000_i128, None)] {
+                let (env, client, admin, oracle) = auth_env();
+                env.mock_all_auths();
+                let r1 = Address::generate(&env);
+                let r2 = Address::generate(&env);
+                let shares = vec![&env, (r1.clone(), 7_000_u32), (r2.clone(), 3_000_u32)];
+                client.configure_fixed_shares(&shares);
+                let caller = if as_admin { admin } else { oracle };
+                client.distribute_fixed(&caller, &amount);
+
+                let fixed_event = |recipient: &Address, share: i128| {
+                    (
+                        client.address.clone(),
+                        (
+                            Symbol::new(&env, EVENT_FIXED_DISTRIBUTED),
+                            recipient.clone(),
+                            share,
+                        )
+                            .into_val(&env),
+                        ().into_val(&env),
+                    )
+                };
+                let expected_events = match dust {
+                    Some(dust) => vec![
+                        &env,
+                        fixed_event(&r1, 700),
+                        fixed_event(&r2, 300),
+                        (
+                            client.address.clone(),
+                            (Symbol::new(&env, EVENT_FIXED_SPLIT_DUST), dust, amount)
+                                .into_val(&env),
+                            ().into_val(&env),
+                        ),
+                    ],
+                    None => vec![&env, fixed_event(&r1, 700), fixed_event(&r2, 300)],
+                };
+                assert_eq!(
+                    env.events().all().filter_by_contract(&client.address),
+                    expected_events,
+                    "as_admin = {as_admin}, amount = {amount}"
+                );
+            }
         }
     }
 
@@ -3588,8 +3647,10 @@ mod accounting {
         token_client.mint(&t.admin, &10_000);
         t.client().deposit(&t.admin, &10_000);
 
-        let (root, claims) =
-            build_manifest(&t.env, &[(contributor.clone(), 1_000), (t.admin.clone(), 9_000)]);
+        let (root, claims) = build_manifest(
+            &t.env,
+            &[(contributor.clone(), 1_000), (t.admin.clone(), 9_000)],
+        );
         t.client().post_cycle_root(&1, &root, &10_000);
         t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
         t.client()
@@ -3634,10 +3695,8 @@ mod accounting {
         token_client.mint(&t.admin, &10_000);
         t.client().deposit(&t.admin, &5_000);
 
-        let (root, claims) = build_manifest(
-            &t.env,
-            &[(alice.clone(), 2_000), (bob.clone(), 3_000)],
-        );
+        let (root, claims) =
+            build_manifest(&t.env, &[(alice.clone(), 2_000), (bob.clone(), 3_000)]);
         t.client().post_cycle_root(&1, &root, &5_000);
         t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
 
@@ -3715,7 +3774,9 @@ mod claim_validity_independent_of_sequence {
 
         // Now advance **only the timestamp** to 1_000_000 + CHALLENGE_WINDOW_SECS
         // Keep sequence at 1_000_000.
-        t.env.ledger().set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS);
+        t.env
+            .ledger()
+            .set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS);
         t.client()
             .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
         assert_eq!(t.client().get_balance(&t.admin), 100);
@@ -3772,7 +3833,9 @@ mod claim_validity_independent_of_sequence {
         t.client().post_cycle_root(&1, &root, &100);
 
         // Attempt at same sequence, insufficient timestamp
-        t.env.ledger().set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS - 1);
+        t.env
+            .ledger()
+            .set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS - 1);
         assert_eq!(
             t.client()
                 .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
@@ -3780,7 +3843,9 @@ mod claim_validity_independent_of_sequence {
         );
 
         // Advance timestamp to the boundary (without changing sequence)
-        t.env.ledger().set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS);
+        t.env
+            .ledger()
+            .set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS);
         t.client()
             .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
         assert_eq!(t.client().get_balance(&t.admin), 100);
@@ -3802,7 +3867,9 @@ mod claim_validity_independent_of_sequence {
             t.env.ledger().set_sequence_number(1);
             t.env.ledger().set_timestamp(2_000_000);
             t.client().post_cycle_root(&1, &root, &300);
-            t.env.ledger().set_timestamp(2_000_000 + CHALLENGE_WINDOW_SECS);
+            t.env
+                .ledger()
+                .set_timestamp(2_000_000 + CHALLENGE_WINDOW_SECS);
             t.client()
                 .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
             assert_eq!(t.client().get_balance(&t.admin), 100);
@@ -3819,7 +3886,9 @@ mod claim_validity_independent_of_sequence {
             t.env.ledger().set_sequence_number(1_000);
             t.env.ledger().set_timestamp(3_000_000);
             t.client().post_cycle_root(&2, &root2, &300);
-            t.env.ledger().set_timestamp(3_000_000 + CHALLENGE_WINDOW_SECS);
+            t.env
+                .ledger()
+                .set_timestamp(3_000_000 + CHALLENGE_WINDOW_SECS);
             t.client()
                 .credit_claim(&t.admin, &2, &100, proof_for(&claims2, &t.admin));
             assert_eq!(t.client().get_balance(&t.admin), 100);
@@ -3836,7 +3905,9 @@ mod claim_validity_independent_of_sequence {
             t.env.ledger().set_sequence_number(1_000_000);
             t.env.ledger().set_timestamp(4_000_000);
             t.client().post_cycle_root(&3, &root3, &300);
-            t.env.ledger().set_timestamp(4_000_000 + CHALLENGE_WINDOW_SECS);
+            t.env
+                .ledger()
+                .set_timestamp(4_000_000 + CHALLENGE_WINDOW_SECS);
             t.client()
                 .credit_claim(&t.admin, &3, &100, proof_for(&claims3, &t.admin));
             assert_eq!(t.client().get_balance(&t.admin), 100);
@@ -3854,7 +3925,10 @@ mod claim_budget {
         env: &Env,
         leaf_count: usize,
     ) -> (BytesN<32>, std::vec::Vec<(Address, i128, Vec<BytesN<32>>)>) {
-        assert!(leaf_count.is_power_of_two(), "leaf_count must be a power of two");
+        assert!(
+            leaf_count.is_power_of_two(),
+            "leaf_count must be a power of two"
+        );
         let mut entries = std::vec::Vec::with_capacity(leaf_count);
         for i in 0..leaf_count {
             entries.push((Address::generate(env), (i + 1) as i128));
@@ -3874,13 +3948,15 @@ mod claim_budget {
         assert_eq!(proof.len(), expected_depth, "proof depth mismatch");
         // Measure the cost of credit_claim.
         t.env.cost_estimate().budget().reset_tracker();
-        t.client()
-            .credit_claim(contributor, &1, amount, proof);
+        t.client().credit_claim(contributor, &1, amount, proof);
         let cpu = t.env.cost_estimate().budget().cpu_instruction_cost();
         let mem = t.env.cost_estimate().budget().memory_bytes_cost();
         std::println!(
             "claim_budget (leaves={}, depth={}): cpu={} instructions, mem={} bytes",
-            leaf_count, expected_depth, cpu, mem
+            leaf_count,
+            expected_depth,
+            cpu,
+            mem
         );
         // Mainnet transaction budget: 100M instructions, 40MB memory.
         // These bounds are conservative to ensure we stay well inside budget
@@ -3933,19 +4009,27 @@ mod claim_budget {
         // Claim from the first 32 contributors and measure cumulative cost.
         t.env.cost_estimate().budget().reset_tracker();
         for (contributor, amount, proof) in claims.iter().take(32) {
-            t.client()
-                .credit_claim(contributor, &1, amount, proof);
+            t.client().credit_claim(contributor, &1, amount, proof);
         }
         let cpu = t.env.cost_estimate().budget().cpu_instruction_cost();
         let mem = t.env.cost_estimate().budget().memory_bytes_cost();
         std::println!(
             "claim_budget (32 claims from 1_024-leaf tree): cpu={} instructions, mem={} bytes",
-            cpu, mem
+            cpu,
+            mem
         );
         // 32 claims ├ù ~200K instructions per claim = ~6.4M instructions.
         // Stay well below 100M to allow for other contract operations.
-        assert!(cpu < 20_000_000, "32 claims used {} instructions, exceeds 20M ceiling", cpu);
-        assert!(mem < 10_000_000, "32 claims used {} bytes, exceeds 10MB ceiling", mem);
+        assert!(
+            cpu < 20_000_000,
+            "32 claims used {} instructions, exceeds 20M ceiling",
+            cpu
+        );
+        assert!(
+            mem < 10_000_000,
+            "32 claims used {} bytes, exceeds 10MB ceiling",
+            mem
+        );
         // Verify all claims succeeded.
         for (contributor, amount, _) in claims.iter().take(32) {
             assert_eq!(t.client().get_balance(contributor), *amount);
