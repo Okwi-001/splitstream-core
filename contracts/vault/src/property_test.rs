@@ -462,6 +462,7 @@ fn post_single_claim(
     (cycle_id, amount, posted_at, proof)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assert_payment_invariants(
     client: &SplitStreamVaultClient<'_>,
     token_client: &token::TokenClient<'_>,
@@ -526,7 +527,7 @@ fn assert_underfunded_withdraw_fails_with_token_error(
 #[test]
 fn vault_payouts_never_exceed_deposits_across_seeded_sequences() {
     for case in 0..24u64 {
-        let seed = 0x76_05_5EED_0000_0001u64.wrapping_add(case * 0x9E37_79B9);
+        let seed = 0x7605_5EED_0000_0001u64.wrapping_add(case * 0x9E37_79B9);
         let mut rng = Rng::new(seed);
         let env = Env::default();
         env.mock_all_auths();
